@@ -260,7 +260,14 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
 
     private static ReadOnlyMemory<byte> SerializeRecords(IReadOnlyList<K2Record> records, CancellationToken ct)
     {
-        var buffer = new ArrayBufferWriter<byte>();
+        // Include base64 expansion so a large batch does not repeatedly grow and copy its prefix.
+        long estimate = 16;
+        for (int i = 0; i < records.Count && estimate < 5_000_000; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            estimate += 32 + ((records[i]?.Content?.LongLength ?? 0) + 2) / 3 * 4;
+        }
+        var buffer = new ArrayBufferWriter<byte>((int)Math.Clamp(estimate, 256, 5_000_000));
         using var writer = new Utf8JsonWriter(buffer);
         writer.WriteStartObject();
         writer.WriteStartArray("records");
