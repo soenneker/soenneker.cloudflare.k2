@@ -25,6 +25,30 @@ public sealed class CloudflareK2Tests
     private const string Account = "44444444444444444444444444444444";
 
     [Test]
+    public async Task Produce_preserves_optional_and_escaped_headers(CancellationToken cancellationToken)
+    {
+        using var handler = new Handler(async request =>
+        {
+            using JsonDocument body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            JsonElement records = body.RootElement.GetProperty("records");
+            Check(records.GetArrayLength() == 3);
+            Check(!records[0].TryGetProperty("headers", out _));
+            Check(records[1].GetProperty("headers").GetRawText() == "{}");
+            Check(records[2].GetProperty("headers").GetProperty("quoted\"").GetString() == "line\n\u03bb");
+            Check(records[2].GetProperty("content").GetBytesFromBase64().SequenceEqual(new byte[] { 255, 254 }));
+            return Response("{\"success\":true}");
+        });
+        using var http = new System.Net.Http.HttpClient(handler);
+        await Client(http).SendMessages(Stream, new K2Record[]
+        {
+            new() { Content = [1] },
+            new() { Content = [2], Headers = new() },
+            new() { Content = [255, 254], Headers = new() { ["quoted\""] = "line\n\u03bb" } }
+        }, cancellationToken);
+        Check(handler.Calls == 1);
+    }
+
+    [Test]
     public async Task Transmitter_preserves_json_and_type_header(CancellationToken cancellationToken)
     {
         using var handler = new Handler(async request =>

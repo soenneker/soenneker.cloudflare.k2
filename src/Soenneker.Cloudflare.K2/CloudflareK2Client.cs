@@ -25,7 +25,9 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
 {
     private readonly ICloudflareHttpClient _http;
     private readonly string _token;
+    private static readonly SearchValues<char> _hex = SearchValues.Create("0123456789ABCDEFabcdef");
     private readonly string _accountId;
+    private string? _streamsUrl;
     private static K2JsonContext Json => K2JsonContext.Default;
 
     public CloudflareK2Client(ICloudflareHttpClient httpClient, IOptions<CloudflareK2Options> options)
@@ -64,9 +66,9 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
             throw new ArgumentOutOfRangeException(nameof(page));
         if (perPage is < 1 or > 100)
             throw new ArgumentOutOfRangeException(nameof(perPage));
-        string uri = $"{Streams()}?page={page}&per_page={perPage}";
-        if (name != null)
-            uri += "&name=" + Uri.EscapeDataString(name);
+        string uri = name is null
+            ? $"{Streams()}?page={page}&per_page={perPage}"
+            : $"{Streams()}?page={page}&per_page={perPage}&name={Uri.EscapeDataString(name)}";
         using JsonDocument response = await Send(HttpMethod.Get, uri, null, false, cancellationToken).NoSync();
         return response.RootElement.Deserialize(Json.K2StreamPage) ?? throw new JsonException("Missing stream page.");
     }
@@ -102,13 +104,13 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string endpoint = Endpoint(streamId);
+        string endpoint = Endpoint(streamId, "/produce");
         ArgumentNullException.ThrowIfNull(records);
         if (records.Count == 0)
             throw new ArgumentException("A batch must contain at least one record.", nameof(records));
         ReadOnlyMemory<byte> body = SerializeRecords(records, cancellationToken);
         using JsonDocument response =
-            await Send(HttpMethod.Post, endpoint + "/produce", body, true, cancellationToken).NoSync();
+            await Send(HttpMethod.Post, endpoint, body, true, cancellationToken).NoSync();
     }
 
     public async ValueTask<K2Subscription> CreateSubscription(string streamId, string name, bool startAtLatest = false,
@@ -116,7 +118,7 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
     {
         ValidateName(name, true);
         var body = new K2CreateSubscription(name, new K2StartPosition { Type = startAtLatest ? "latest" : "earliest" });
-        using JsonDocument response = await Send(HttpMethod.Post, Endpoint(streamId) + "/subscriptions",
+        using JsonDocument response = await Send(HttpMethod.Post, Endpoint(streamId, "/subscriptions"),
             Serialize(body, Json.K2CreateSubscription), false, cancellationToken).NoSync();
         return Result(response, Json.K2Subscription);
     }
@@ -124,9 +126,10 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
     public async ValueTask<List<K2Subscription>> ListSubscriptions(string streamId, string? name = null,
         CancellationToken cancellationToken = default)
     {
-        string uri = Endpoint(streamId) + "/subscriptions";
-        if (name != null)
-            uri += "?name=" + Uri.EscapeDataString(name);
+        ValidateId(streamId);
+        string uri = name is null
+            ? $"https://{streamId}.k2.cloudflarestorage.com/subscriptions"
+            : $"https://{streamId}.k2.cloudflarestorage.com/subscriptions?name={Uri.EscapeDataString(name)}";
         using JsonDocument response = await Send(HttpMethod.Get, uri, null, false, cancellationToken).NoSync();
         return Result(response, Json.ListK2Subscription);
     }
@@ -152,7 +155,7 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
         ValidateWorker(workerId);
         if (maxRecords is < 1 or > 10_000)
             throw new ArgumentOutOfRangeException(nameof(maxRecords));
-        using JsonDocument response = await Send(HttpMethod.Post, Subscription(streamId, subscriptionId) + "/consume",
+        using JsonDocument response = await Send(HttpMethod.Post, Subscription(streamId, subscriptionId, "/consume"),
                 Serialize(new K2ConsumeRequest(workerId, maxRecords), Json.K2ConsumeRequest), false, cancellationToken)
             .NoSync();
         return Result(response, Json.K2Batch);
@@ -185,7 +188,9 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
     {
         ValidateId(batch);
         ValidateWorker(worker);
-        return Send(HttpMethod.Post, $"{Subscription(stream, subscription)}/batches/{batch}/{action}",
+        ValidateId(subscription);
+        ValidateId(stream);
+        return Send(HttpMethod.Post, $"https://{stream}.k2.cloudflarestorage.com/subscriptions/{subscription}/batches/{batch}/{action}",
             Serialize(new K2WorkerRequest(worker), Json.K2WorkerRequest), false, ct);
     }
 
@@ -229,7 +234,7 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
 
         int? code = null;
         bool retryable = false;
-        string message = $"K2 request failed (HTTP {(int)response.StatusCode}).";
+        string? message = null;
         if (root.ValueKind == JsonValueKind.Object)
         {
             JsonElement error = default;
@@ -252,7 +257,7 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
         }
 
         document.Dispose();
-        throw new CloudflareK2Exception(message, response.StatusCode, code, retryable);
+        throw new CloudflareK2Exception(message ?? $"K2 request failed (HTTP {(int)response.StatusCode}).", response.StatusCode, code, retryable);
     }
 
     private static byte[] Serialize<T>(T value, JsonTypeInfo<T> info) =>
@@ -265,10 +270,21 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
         for (int i = 0; i < records.Count && estimate < 5_000_000; i++)
         {
             ct.ThrowIfCancellationRequested();
-            estimate += 32 + ((records[i]?.Content?.LongLength ?? 0) + 2) / 3 * 4;
+            K2Record? record = records[i];
+            estimate += 16 + ((record?.Content?.LongLength ?? 0) + 2) / 3 * 4;
+            if (record?.Headers is { } headers)
+            {
+                estimate += 12;
+                if (headers.Count <= 32)
+                    foreach ((string name, string value) in headers)
+                        estimate += 6L + name.Length + (value?.Length ?? 0);
+            }
         }
-        var buffer = new ArrayBufferWriter<byte>((int)Math.Clamp(estimate, 256, 5_000_000));
-        using var writer = new Utf8JsonWriter(buffer);
+        // Allow room for the initial Utf8JsonWriter span and escaped header text.
+        int capacity = (int)Math.Min(estimate + 256, 5_000_000);
+        var buffer = new ArrayBufferWriter<byte>(capacity);
+        // This method owns the complete JSON structure. Header names and values still use normal escaping.
+        using var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { SkipValidation = true });
         writer.WriteStartObject();
         writer.WriteStartArray("records");
         for (int i = 0; i < records.Count; i++)
@@ -276,7 +292,16 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
             ct.ThrowIfCancellationRequested();
             K2Record record = records[i];
             ValidateRecord(record);
-            JsonSerializer.Serialize(writer, record, Json.K2Record);
+            writer.WriteStartObject();
+            writer.WriteBase64String("content"u8, record.Content);
+            if (record.Headers is { } headers)
+            {
+                writer.WriteStartObject("headers"u8);
+                foreach ((string key, string value) in headers)
+                    writer.WriteString(key, value);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndObject();
             // Reserve the closing array and object; stop before encoding the rest
             // of an oversized input, and send the buffer without a final copy.
             if (writer.BytesCommitted + writer.BytesPending + 2 > 5_000_000)
@@ -294,24 +319,30 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
 
     private string Streams(string? streamId = null)
     {
-        ValidateId(_accountId);
-        string uri = $"https://api.cloudflare.com/client/v4/accounts/{_accountId}/k2/streams";
+        string? uri = _streamsUrl;
+        if (uri is null)
+        {
+            ValidateId(_accountId);
+            _streamsUrl = uri = $"https://api.cloudflare.com/client/v4/accounts/{_accountId}/k2/streams";
+        }
+
         if (streamId == null)
             return uri;
         ValidateId(streamId);
         return uri + "/" + streamId;
     }
 
-    private static string Endpoint(string stream)
+    private static string Endpoint(string stream, string path)
     {
         ValidateId(stream);
-        return $"https://{stream}.k2.cloudflarestorage.com";
+        return $"https://{stream}.k2.cloudflarestorage.com{path}";
     }
 
-    private static string Subscription(string stream, string subscription)
+    private static string Subscription(string stream, string subscription, string suffix = "")
     {
         ValidateId(subscription);
-        return Endpoint(stream) + "/subscriptions/" + subscription;
+        ValidateId(stream);
+        return $"https://{stream}.k2.cloudflarestorage.com/subscriptions/{subscription}{suffix}";
     }
 
     internal static void ValidateId(string id)
@@ -319,9 +350,8 @@ public sealed class CloudflareK2Client : ICloudflareK2Client
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         if (id.Length != 32)
             throw new ArgumentException("Expected a 32-character hexadecimal Cloudflare ID.", nameof(id));
-        foreach (char c in id)
-            if (!char.IsAsciiHexDigit(c))
-                throw new ArgumentException("Expected a hexadecimal Cloudflare ID.", nameof(id));
+        if (id.AsSpan().ContainsAnyExcept(_hex))
+            throw new ArgumentException("Expected a hexadecimal Cloudflare ID.", nameof(id));
     }
 
     private static void ValidateWorker(string worker)
